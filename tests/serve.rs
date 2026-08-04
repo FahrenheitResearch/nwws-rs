@@ -13,9 +13,7 @@ use tower::ServiceExt;
 
 const TORNADO_XML: &str = include_str!("fixtures/nwws_oi_tornado_warning.xml");
 
-/// The fixture warning's VTEC window is 2026-04-21T16:00Z to 16:30Z. Server
-/// day scoping is a window around `at` clamped to today, so reach from the
-/// event date to the capture date with a generous `days` value.
+/// The fixture warning's VTEC window is 2026-04-21T16:00Z to 16:30Z.
 const FIXTURE_ACTIVE_AT: &str = "2026-04-21T16:25:00Z";
 
 fn build_archive(label: &str) -> PathBuf {
@@ -29,6 +27,43 @@ fn build_archive(label: &str) -> PathBuf {
         .process_bytes(IngestHint::OpenInterface, TORNADO_XML.trim().as_bytes())
         .expect("ingest fixture");
     assert_eq!(report.records.len(), 1, "fixture must archive one record");
+    root
+}
+
+fn build_historical_archive(label: &str) -> PathBuf {
+    let root = build_archive(label);
+    let current_day = {
+        let mut entries = std::fs::read_dir(&root)
+            .expect("read archive root")
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .chars()
+                    .all(|ch| ch.is_ascii_digit())
+            });
+        let year = entries.next().expect("capture year directory").path();
+        let month = std::fs::read_dir(year)
+            .expect("read capture year")
+            .next()
+            .expect("capture month entry")
+            .expect("capture month")
+            .path();
+        std::fs::read_dir(month)
+            .expect("read capture month")
+            .next()
+            .expect("capture day entry")
+            .expect("capture day")
+            .path()
+    };
+    let fixture_day = root.join("2026").join("04").join("21");
+    if current_day != fixture_day {
+        std::fs::create_dir_all(fixture_day.parent().expect("fixture month"))
+            .expect("create fixture month");
+        std::fs::rename(current_day, &fixture_day).expect("move fixture capture partition");
+    }
     root
 }
 
@@ -109,12 +144,12 @@ async fn product_lookup_round_trips_raw_text() {
 
 #[tokio::test]
 async fn active_warnings_resolves_fixture_window() {
-    let archive = build_archive("active");
+    let archive = build_historical_archive("active");
     let (state, _) = ServeState::new(archive.clone(), false);
 
     let (status, body) = get_json(
         state.clone(),
-        &format!("/v1/warnings/active?at={FIXTURE_ACTIVE_AT}&days=92"),
+        &format!("/v1/warnings/active?at={FIXTURE_ACTIVE_AT}&days=1"),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
@@ -122,19 +157,19 @@ async fn active_warnings_resolves_fixture_window() {
     assert_eq!(body["records"][0]["office"], "KLOT");
 
     // After VTEC expiry the same scan must come back empty.
-    let (_, expired) = get_json(state, "/v1/warnings/active?at=2026-04-21T17:00:00Z&days=92").await;
+    let (_, expired) = get_json(state, "/v1/warnings/active?at=2026-04-21T17:00:00Z&days=1").await;
     assert_eq!(expired["active_records"], 0);
     let _ = std::fs::remove_dir_all(&archive);
 }
 
 #[tokio::test]
 async fn timeline_reports_lifecycle() {
-    let archive = build_archive("timeline");
+    let archive = build_historical_archive("timeline");
     let (state, _) = ServeState::new(archive.clone(), false);
 
     let (status, body) = get_json(
         state,
-        &format!("/v1/timeline?at={FIXTURE_ACTIVE_AT}&days=92"),
+        &format!("/v1/timeline?at={FIXTURE_ACTIVE_AT}&days=1"),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
