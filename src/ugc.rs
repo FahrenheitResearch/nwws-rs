@@ -389,10 +389,6 @@ fn parse_designator<'a>(state: &str, kind: UgcKind, designator: &str) -> Result<
     }
 
     if let Some((start, end)) = designator.split_once('>') {
-        if kind != UgcKind::Zone {
-            return Err(ParseError::new(ErrorKind::InvalidField("ugc range")));
-        }
-
         let start = parse_number(start)?;
         let end = parse_number(end)?;
         return Ok(UgcCode::Range {
@@ -532,8 +528,18 @@ mod tests {
     }
 
     #[test]
-    fn rejects_county_ranges() {
-        assert!(UgcString::parse("MOC001>005-121530-").is_err());
+    fn parses_documented_statewide_county_range() {
+        let ugc = UgcString::parse("ILC001>203-100215-").unwrap();
+        assert_eq!(ugc.kind(), UgcKind::County);
+        assert!(matches!(
+            &ugc.codes()[0],
+            UgcCode::Range {
+                state,
+                kind: UgcKind::County,
+                start: 1,
+                end: 203,
+            } if state == "IL"
+        ));
     }
 
     #[test]

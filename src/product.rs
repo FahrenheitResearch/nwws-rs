@@ -150,7 +150,12 @@ impl<'a> ProductSegment<'a> {
                     pvtec.push(code);
                     cursor += 1;
                 }
-                Err(_) => break,
+                Err(primary_error) => {
+                    if !pvtec.is_empty() && Hvtec::parse(text).is_ok() {
+                        break;
+                    }
+                    return Err(primary_error);
+                }
             }
         }
 
@@ -160,13 +165,9 @@ impl<'a> ProductSegment<'a> {
             if !text.starts_with('/') {
                 break;
             }
-            match Hvtec::parse(text) {
-                Ok(code) => {
-                    hvtec.push(code);
-                    cursor += 1;
-                }
-                Err(_) => break,
-            }
+            let code = Hvtec::parse(text)?;
+            hvtec.push(code);
+            cursor += 1;
         }
 
         let content_lines = &lines[cursor..];
@@ -901,5 +902,12 @@ mod tests {
                 WarningActionKind::Expire,
             ]
         );
+    }
+
+    #[test]
+    fn rejects_malformed_vtec_in_vtec_position() {
+        let input = "123\nWUUS53 KDMX 010000\nSVRDMX\nIAC001-010100-\n/O.BOGUS.KDMX.SV.W.0001.240601T0000Z-240601T0100Z/\nSevere Thunderstorm Warning\n";
+        let bulletin = WmoMessage::parse_str(input).unwrap();
+        assert!(NwsProduct::parse(&bulletin).is_err());
     }
 }

@@ -2,6 +2,7 @@ use std::collections::HashSet;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::Serialize;
 use time::OffsetDateTime;
@@ -11,6 +12,8 @@ use crate::ingest::{IngestHint, ParsedInput, TransportKind, parse_with_hint};
 use crate::pid201::{Pid201DrainState, Pid201Record, Pid201StreamAdapter};
 use crate::product::{NwwsContent, ProductFamily};
 use crate::{NwwsOiMessage, ParseError, Result as ParseResult, WmoFrameKind};
+
+static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 pub type Result<T> = std::result::Result<T, RuntimeError>;
 
@@ -125,10 +128,59 @@ impl ArchiveStore {
         let raw_path = directory.join(format!("{fingerprint}.{extension}"));
         let metadata_path = directory.join(format!("{fingerprint}.json"));
 
-        fs::write(&raw_path, raw_bytes)?;
-        fs::write(&metadata_path, serde_json::to_vec_pretty(metadata)?)?;
+        let metadata_bytes = serde_json::to_vec_pretty(metadata)?;
+        write_atomic_if_absent(&raw_path, raw_bytes)?;
+        write_atomic_if_absent(&metadata_path, &metadata_bytes)?;
         Ok((raw_path, metadata_path))
     }
+}
+
+fn write_atomic_if_absent(path: &Path, contents: &[u8]) -> io::Result<()> {
+    if path.is_file() {
+        return Ok(());
+    }
+
+    let parent = path
+        .parent()
+        .ok_or_else(|| io::Error::other("archive path has no parent"))?;
+    let file_name = path
+        .file_name()
+        .ok_or_else(|| io::Error::other("archive path has no file name"))?
+        .to_string_lossy();
+    let sequence = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let temporary = parent.join(format!(
+        ".{file_name}.{}.{}.tmp",
+        std::process::id(),
+        sequence
+    ));
+
+    let result = (|| {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)?;
+        file.write_all(contents)?;
+        file.sync_all()?;
+
+        if path.is_file() {
+            fs::remove_file(&temporary)?;
+            return Ok(());
+        }
+
+        match fs::rename(&temporary, path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                fs::remove_file(&temporary)?;
+                Ok(())
+            }
+            Err(error) => Err(error),
+        }
+    })();
+
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    result
 }
 
 #[derive(Debug, Clone)]
@@ -324,12 +376,13 @@ impl IngestService {
         record: PreparedRecord,
         output: &mut Vec<ArchiveRecord>,
     ) -> Result<()> {
-        let duplicate = !self.dedupe.insert(&record.fingerprint)?;
+        let duplicate = self.dedupe.contains(&record.fingerprint);
         if duplicate && !self.archive_duplicates {
             return Ok(());
         }
 
-        for archive in self.router.archives_for(&record.metadata) {
+        let archives = self.router.archives_for(&record.metadata);
+        for archive in archives {
             let (raw_path, metadata_path) =
                 archive.write_record(&record.fingerprint, &record.raw_bytes, &record.metadata)?;
             output.push(ArchiveRecord {
@@ -339,6 +392,10 @@ impl IngestService {
                 metadata_path,
                 metadata: record.metadata.clone(),
             });
+        }
+
+        if !duplicate {
+            self.dedupe.insert(&record.fingerprint)?;
         }
 
         Ok(())
@@ -618,6 +675,38 @@ mod tests {
         assert!(first.records[0].raw_path.exists());
         assert_eq!(first.records[0].metadata.source, RecordSource::RawBulletin);
         assert!(second.records.is_empty());
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn archive_failure_does_not_poison_dedupe_store() {
+        let dir = temp_dir_path("nwws_rs_runtime_archive_failure");
+        let blocked_archive = dir.join("blocked-archive");
+        let dedupe_path = dir.join("state").join("dedupe.txt");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&blocked_archive, "not a directory").unwrap();
+
+        let input = include_bytes!("../tests/fixtures/wmo_tornado_warning.txt");
+        let content = crate::NwwsContent::parse_bulletin(input).unwrap();
+        let fingerprint = semantic_fingerprint(&content);
+        let router = MessageRouter::new(Some(ArchiveStore::new(&blocked_archive)));
+        let dedupe = DedupeStore::open(&dedupe_path).unwrap();
+        let mut service = IngestService::new(router, dedupe);
+
+        assert!(
+            service
+                .process_bytes(IngestHint::RawBulletin, input)
+                .is_err()
+        );
+        let reopened = DedupeStore::open(&dedupe_path).unwrap();
+        assert!(!reopened.contains(&fingerprint));
+
+        let valid_archive = dir.join("archive");
+        let router = MessageRouter::new(Some(ArchiveStore::new(&valid_archive)));
+        let mut retry = IngestService::new(router, reopened);
+        let report = retry.process_bytes(IngestHint::RawBulletin, input).unwrap();
+        assert_eq!(report.records.len(), 1);
 
         std::fs::remove_dir_all(dir).unwrap();
     }

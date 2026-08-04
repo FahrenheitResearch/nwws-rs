@@ -18,6 +18,8 @@ use crate::oi::NwwsOiMessage;
 pub type Result<T> = std::result::Result<T, OiClientError>;
 pub type OiClientResult<T> = Result<T>;
 
+const DEFAULT_MAX_XMPP_STANZA_BYTES: usize = 4 << 20;
+
 #[derive(Debug)]
 pub enum OiClientError {
     Io(io::Error),
@@ -92,6 +94,8 @@ pub struct OiClientConfig {
     pub nickname: String,
     pub room_password: Option<String>,
     pub history_stanzas: u32,
+    /// Maximum buffered size of one XMPP stream fragment or stanza.
+    pub max_stanza_bytes: usize,
     pub connect_timeout: Duration,
     pub read_timeout: Option<Duration>,
     pub write_timeout: Option<Duration>,
@@ -114,6 +118,7 @@ impl OiClientConfig {
             nickname: username.clone(),
             room_password: Some(password),
             history_stanzas: 0,
+            max_stanza_bytes: DEFAULT_MAX_XMPP_STANZA_BYTES,
             connect_timeout: Duration::from_secs(15),
             read_timeout: Some(Duration::from_secs(30)),
             write_timeout: Some(Duration::from_secs(30)),
@@ -241,7 +246,7 @@ impl NwwsOiClient<StreamOwned<ClientConnection, TcpStream>> {
         P: Read + Write,
         U: TlsUpgrader<P>,
     {
-        let mut plain = XmppSession::new(stream);
+        let mut plain = XmppSession::new(stream, config.max_stanza_bytes);
         plain.write_xml(&initial_stream_open(&config))?;
         let features = parse_features(&read_named_fragment(&mut plain, "features")?)?;
         if !features.starttls {
@@ -254,7 +259,7 @@ impl NwwsOiClient<StreamOwned<ClientConnection, TcpStream>> {
         expect_root(&plain.read_fragment()?, "proceed")?;
 
         let secure = upgrader.upgrade(plain.into_stream(), &config.domain)?;
-        let mut session = XmppSession::new(secure);
+        let mut session = XmppSession::new(secure, config.max_stanza_bytes);
 
         session.write_xml(&initial_stream_open(&config))?;
         let auth_features = parse_features(&read_named_fragment(&mut session, "features")?)?;
@@ -389,10 +394,10 @@ impl<S> XmppSession<S>
 where
     S: Read + Write,
 {
-    fn new(stream: S) -> Self {
+    fn new(stream: S, max_fragment_len: usize) -> Self {
         Self {
             stream,
-            reader: XmppReader::default(),
+            reader: XmppReader::with_max_fragment_len(max_fragment_len),
         }
     }
 
@@ -415,20 +420,45 @@ where
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct XmppReader {
     pending: Vec<u8>,
+    max_fragment_len: usize,
+}
+
+impl Default for XmppReader {
+    fn default() -> Self {
+        Self::with_max_fragment_len(DEFAULT_MAX_XMPP_STANZA_BYTES)
+    }
 }
 
 impl XmppReader {
+    fn with_max_fragment_len(max_fragment_len: usize) -> Self {
+        Self {
+            pending: Vec::new(),
+            max_fragment_len,
+        }
+    }
+
     fn read_fragment<R>(&mut self, stream: &mut R) -> Result<String>
     where
         R: Read,
     {
         loop {
             if let Some((fragment, consumed)) = try_extract_fragment(&self.pending)? {
+                if fragment.len() > self.max_fragment_len {
+                    return Err(OiClientError::Protocol(
+                        "XMPP stanza exceeded configured size limit",
+                    ));
+                }
                 self.pending.drain(..consumed);
                 return Ok(fragment);
+            }
+
+            if self.pending.len() > self.max_fragment_len {
+                return Err(OiClientError::Protocol(
+                    "XMPP stanza exceeded configured size limit",
+                ));
             }
 
             let mut buffer = [0_u8; 4096];
@@ -834,8 +864,8 @@ mod tests {
     use std::rc::Rc;
 
     use super::{
-        NwwsOiClient, OiClientConfig, Result, TlsUpgrader, bind_iq, initial_stream_open,
-        join_room_presence, sasl_plain_auth, session_iq, starttls_stanza,
+        NwwsOiClient, OiClientConfig, OiClientError, Result, TlsUpgrader, XmppReader, bind_iq,
+        initial_stream_open, join_room_presence, sasl_plain_auth, session_iq, starttls_stanza,
     };
 
     const SAMPLE_MESSAGE: &str = "<message to='enduser@server/laptop' type='groupchat' from='nwws@nwws-oi.weather.gov/nwws-oi'><body>KARX issues RR8 valid 2013-05-25T02:20:34Z</body><html xmlns='http://jabber.org/protocol/xhtml-im'><body xmlns='http://www.w3.org/1999/xhtml'>KARX issues RR8 valid 2013-05-25T02:20:34Z</body></html><x xmlns='nwws-oi' cccc='KARX' ttaaii='SRUS83' issue='2013-05-25T02:20:34Z' awipsid='RR8ARX' id='10313.6'>111\r\r\nSRUS83 KARX 250220\r\r\nRR8ARX\r\r\n:\r\r\n: AUTOMATED GAUGE DATA COLLECTED FROM IOWA FLOOD CENTER\r\r\n:\r\r\n.A CDGI4 20130524 C DH2100/HGIRP 2.63 : MORGAN CREEK NEAR CEDAR RAPIDS</x></message>";
@@ -1031,5 +1061,17 @@ mod tests {
             self.domains.borrow_mut().push(domain.to_owned());
             Ok(self.secure)
         }
+    }
+
+    #[test]
+    fn rejects_oversized_incomplete_stanza() {
+        let mut reader = XmppReader::with_max_fragment_len(32);
+        let mut stream = io::Cursor::new(format!("<message>{}", "x".repeat(64)).into_bytes());
+
+        let error = reader.read_fragment(&mut stream).unwrap_err();
+        assert!(matches!(
+            error,
+            OiClientError::Protocol("XMPP stanza exceeded configured size limit")
+        ));
     }
 }
