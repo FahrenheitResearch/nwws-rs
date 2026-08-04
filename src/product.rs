@@ -165,13 +165,9 @@ impl<'a> ProductSegment<'a> {
             if !text.starts_with('/') {
                 break;
             }
-            match Hvtec::parse(text) {
-                Ok(code) => {
-                    hvtec.push(code);
-                    cursor += 1;
-                }
-                Err(error) => return Err(error),
-            }
+            let code = Hvtec::parse(text)?;
+            hvtec.push(code);
+            cursor += 1;
         }
 
         let content_lines = &lines[cursor..];
