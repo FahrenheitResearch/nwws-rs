@@ -126,6 +126,11 @@ fn split_line(input: &str) -> Option<(&str, &str)> {
     let lf_index = memchr(LF, bytes)?;
     if lf_index >= 2 && bytes[lf_index - 2] == CR && bytes[lf_index - 1] == CR {
         Some((&input[..lf_index - 2], &input[lf_index + 1..]))
+    } else if bytes.get(lf_index + 1) == Some(&LF) {
+        // The live NWWS-OI feed currently emits LF LF between logical WMO
+        // header lines. Treat it like the documented CR CR LF separator;
+        // otherwise the second LF becomes an empty heading line.
+        Some((&input[..lf_index], &input[lf_index + 2..]))
     } else if lf_index >= 1 && bytes[lf_index - 1] == CR {
         Some((&input[..lf_index - 1], &input[lf_index + 1..]))
     } else {
@@ -197,6 +202,18 @@ mod tests {
         assert_eq!(message.heading.ttaaii(), "WUUS55");
         assert_eq!(message.heading.cccc(), "KPSR");
         assert_eq!(message.awips_id.unwrap().raw(), "SVRPSR");
+    }
+
+    #[test]
+    fn parses_live_open_interface_double_lf_headers() {
+        let bulletin = "512\n\nSRAK57 PAJK 150145\n\nRR3AJK\n\n.A TRMA2 20260815 Z DH0130/US 1/";
+        let message = WmoMessage::parse_str(bulletin).unwrap();
+
+        assert_eq!(message.sequence_number, Some(512));
+        assert_eq!(message.heading.ttaaii(), "SRAK57");
+        assert_eq!(message.heading.cccc(), "PAJK");
+        assert_eq!(message.awips_id.unwrap().raw(), "RR3AJK");
+        assert!(message.body.contains(".A TRMA2"));
     }
 
     #[test]
