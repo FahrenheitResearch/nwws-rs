@@ -147,25 +147,25 @@ impl NwwsOiPayload {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NwwsOiId {
-    pub process_id: u32,
+    pub process_id: String,
     pub sequence: u64,
 }
 
 impl NwwsOiId {
     pub fn parse(input: &str) -> Result<Self> {
         let (process_id, sequence) = input
-            .split_once('.')
+            .rsplit_once('.')
             .ok_or_else(|| ParseError::new(ErrorKind::InvalidField("nwws id")))?;
-        let process_id = process_id
-            .parse()
-            .map_err(|_| ParseError::new(ErrorKind::InvalidField("nwws id")))?;
+        if process_id.is_empty() {
+            return Err(ParseError::new(ErrorKind::InvalidField("nwws id")));
+        }
         let sequence = sequence
             .parse()
             .map_err(|_| ParseError::new(ErrorKind::InvalidField("nwws id")))?;
         Ok(Self {
-            process_id,
+            process_id: process_id.to_owned(),
             sequence,
         })
     }
@@ -409,7 +409,7 @@ RR8ARX
         assert_eq!(
             payload.id,
             NwwsOiId {
-                process_id: 10313,
+                process_id: "10313".to_owned(),
                 sequence: 6
             }
         );
@@ -427,5 +427,18 @@ RR8ARX
     #[test]
     fn rejects_bad_id() {
         assert!(NwwsOiId::parse("10313").is_err());
+        assert!(NwwsOiId::parse(".17").is_err());
+        assert!(NwwsOiId::parse("nwws_processor.not-a-number").is_err());
+    }
+
+    #[test]
+    fn parses_current_nwws_processor_id() {
+        assert_eq!(
+            NwwsOiId::parse("nwws_processor.2534").unwrap(),
+            NwwsOiId {
+                process_id: "nwws_processor".to_owned(),
+                sequence: 2534,
+            }
+        );
     }
 }
